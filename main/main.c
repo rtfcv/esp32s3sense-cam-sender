@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/queue.h>
 
 #include "esp_camera.h"
 #include "esp_wifi.h"
@@ -31,6 +32,8 @@
 #include <esp_event.h>
 #include <esp_mac.h>
 #include <nvs_flash.h>
+
+#include "driver/usb_serial_jtag.h"
 
 #define TAG "TX"
 #define CHUNK 200   // ESP-NOW safe payload
@@ -91,7 +94,8 @@ static void init_camera()
       .xclk_freq_hz = 20000000,          // The clock frequency of the image sensor
       .fb_location = CAMERA_FB_IN_PSRAM, // Set the frame buffer storage location
       .pixel_format = PIXFORMAT_JPEG,    // The pixel format of the image: PIXFORMAT_ + YUV422|GRAYSCALE|RGB565|JPEG
-      .frame_size = FRAMESIZE_QVGA,      // The resolution size of the image: FRAMESIZE_ + QVGA|CIF|VGA|SVGA|XGA|SXGA|UXGA
+      // .frame_size = FRAMESIZE_QVGA,      // The resolution size of the image: FRAMESIZE_ + QVGA|CIF|VGA|SVGA|XGA|SXGA|UXGA
+      .frame_size = FRAMESIZE_QQVGA,      // The resolution size of the image: FRAMESIZE_ + QVGA|CIF|VGA|SVGA|XGA|SXGA|UXGA
       .jpeg_quality = 15,                // The quality of the JPEG image, ranging from 0 to 63.
       .fb_count = 2,                     // The number of frame buffers to use.
       .grab_mode = CAMERA_GRAB_LATEST    //  The image capture mode.
@@ -100,13 +104,101 @@ static void init_camera()
     ESP_ERROR_CHECK(esp_camera_init(&camera_config));
 }
 
-static void send_frame(void *param)
+static void init_serial(){
+    // Init UART to PC
+    // Configure USB SERIAL JTAG
+    usb_serial_jtag_driver_config_t usb_serial_jtag_config = {
+        .rx_buffer_size = 1*1024,
+        .tx_buffer_size = 10*1024,
+    };
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_serial_jtag_config));
+    ESP_LOGI("usb_serial_jtag echo", "USB_SERIAL_JTAG init done");
+}
+
+static void send_frame_esp_serial_old(void *param)
 {
-    camera_fb_t *fb = malloc(sizeof(camera_fb_t));
-    while(xQueueReceive(frame_queue, fb, portMAX_DELAY) == pdTRUE){
-        uint8_t *jpg = fb->buf;
-        size_t len = fb->len;
-        ESP_LOGI("send_frame","trying to send data");
+    camera_fb_t *recv_fb = NULL;
+
+    while(xQueueReceive(frame_queue, &recv_fb, portMAX_DELAY) == pdTRUE){
+        if (recv_fb == NULL) continue;
+
+        const char start[] = "JPEGSTART\n";
+        usb_serial_jtag_write_bytes(start, strlen(start), portMAX_DELAY);
+
+        size_t pos = 0;
+        while (pos < recv_fb->len) {
+            size_t chunk = 64;  // safe chunk size
+            if (pos + chunk > recv_fb->len)
+                chunk = recv_fb->len - pos;
+
+            usb_serial_jtag_write_bytes(recv_fb->buf + pos, chunk, portMAX_DELAY);
+
+            // allow USB driver to flush
+            vTaskDelay(1);
+            pos += chunk;
+        }
+
+        const char end[] = "JPEGEND\n";
+        usb_serial_jtag_write_bytes(end, strlen(end), portMAX_DELAY);
+
+        vTaskDelay(1);
+        esp_camera_fb_return(recv_fb); recv_fb = NULL;
+        vTaskDelay(1);
+    }
+}
+
+static void send_frame_esp_serial(void *param)
+{
+    camera_fb_t *recv_fb = NULL;
+
+    while (xQueueReceive(frame_queue, &recv_fb, portMAX_DELAY) == pdTRUE) {
+        if (recv_fb == NULL) {
+            continue;
+        }
+
+        uint32_t len = (uint32_t)recv_fb->len;
+
+        // 4-byte magic + 4-byte length
+        uint8_t header[8] = {
+            'J', 'G', 'P', 'G',                 // magic
+            (uint8_t)(len & 0xFF),
+            (uint8_t)((len >> 8) & 0xFF),
+            (uint8_t)((len >> 16) & 0xFF),
+            (uint8_t)((len >> 24) & 0xFF),
+        };
+
+        usb_serial_jtag_write_bytes(header, sizeof(header), portMAX_DELAY);
+
+        size_t pos = 0;
+        while (pos < recv_fb->len) {
+            size_t chunk = 64;
+            if (pos + chunk > recv_fb->len) {
+                chunk = recv_fb->len - pos;
+            }
+
+            usb_serial_jtag_write_bytes(recv_fb->buf + pos, chunk, portMAX_DELAY);
+            pos += chunk;
+            vTaskDelay(1);
+        }
+
+        esp_camera_fb_return(recv_fb);
+        recv_fb = NULL;
+        vTaskDelay(1);
+    }
+}
+
+
+
+static void send_frame_esp(void *param)
+{
+    camera_fb_t *recv_fb = NULL;
+
+    while(xQueueReceive(frame_queue, &recv_fb, portMAX_DELAY) == pdTRUE){
+        if (recv_fb == NULL) continue;
+
+        uint8_t *jpg = recv_fb->buf;
+        size_t len = recv_fb->len;
+        ESP_LOGI("send_frame","trying to send data (%u bytes)", (unsigned)len);
         size_t pos = 0;
 
         while (pos < len) {
@@ -115,9 +207,12 @@ static void send_frame(void *param)
             pos += chunk;
             vTaskDelay(1);
         }
+
+        // return the frame AFTER sending
+        esp_camera_fb_return(recv_fb);
+        recv_fb = NULL;
+        vTaskDelay(1);
     }
-    free(fb);
-    fb=NULL;
 }
 
 static void get_frame(void *param){
@@ -125,28 +220,45 @@ static void get_frame(void *param){
     while (1) {
         fb = esp_camera_fb_get();
         ESP_LOGI("main_loop","trying to get FB");
-        if (!fb) continue;
 
-        // send_frame(((camera_fb_t*)fb)->buf, ((camera_fb_t*)fb)->len);
-        xQueueSend(frame_queue, fb, 10000);
+        if (!fb) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+            continue;
+        }
 
-        esp_camera_fb_return(fb);
+        // queue the pointer (queue holds camera_fb_t*)
+        if (xQueueSend(frame_queue, &fb, pdMS_TO_TICKS(10000)) != pdTRUE) {
+            // queue full or failed: return the frame immediately
+            esp_camera_fb_return(fb);
+            fb = NULL;
+            vTaskDelay(1);
+            continue;
+        }
         vTaskDelay(1);
+        // DO NOT call esp_camera_fb_return(fb) here if send succeeded.
     }
 }
 
 void app_main(void)
 {
     init_espnow();
+    init_serial();
     init_camera();
 
     ESP_LOGI(TAG, "Sender ready");
 
-    frame_queue = xQueueCreate(2, sizeof(camera_fb_t*));
+    frame_queue = xQueueCreate(1, sizeof(camera_fb_t*));
+    if (frame_queue == NULL) {
+        ESP_LOGE(TAG, "Failed to create frame queue");
+        return;
+    }
+
+    esp_log_level_set("*", ESP_LOG_WARN);
 
     TaskHandle_t pxCreatedTask1;
-    xTaskCreatePinnedToCore(get_frame, "get_frame", 12288, NULL, 4, &pxCreatedTask1, 0);
+    xTaskCreatePinnedToCore(get_frame, "get_frame", 12288, NULL, 4, &pxCreatedTask1, 1);
 
     TaskHandle_t pxCreatedTask2;
-    xTaskCreatePinnedToCore(send_frame, "send_frame", 12288, NULL, 4, &pxCreatedTask2, 1);
+    // xTaskCreatePinnedToCore(send_frame_esp, "send_frame_esp", 12288, NULL, 4, &pxCreatedTask2, 0);
+    xTaskCreatePinnedToCore(send_frame_esp_serial, "send_frame_serial", 12288, NULL, 4, &pxCreatedTask2, 0);
 }
