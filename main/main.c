@@ -252,12 +252,12 @@ static void init_camera()
       .pin_pclk = PCLK_GPIO_NUM,
 
       .xclk_freq_hz = 20000000,            // The clock frequency of the image sensor
-      .fb_location = CAMERA_FB_IN_PSRAM,   // Set the frame buffer storage location
-      // .fb_location = CAMERA_FB_IN_DRAM,   // Set the frame buffer storage location
+      // .fb_location = CAMERA_FB_IN_PSRAM,   // Set the frame buffer storage location
+      .fb_location = CAMERA_FB_IN_DRAM,   // Set the frame buffer storage location
       .pixel_format = PIXFORMAT_JPEG,      // The pixel format of the image: PIXFORMAT_ + YUV422|GRAYSCALE|RGB565|JPEG
-      .frame_size = FRAMESIZE_QVGA,        // The resolution size of the image: FRAMESIZE_ + QVGA|CIF|VGA|SVGA|XGA|SXGA|UXGA
+      .frame_size = FRAMESIZE_CIF,        // The resolution size of the image: FRAMESIZE_ + QVGA|CIF|VGA|SVGA|XGA|SXGA|UXGA
       // .frame_size = FRAMESIZE_QQVGA,      // The resolution size of the image: FRAMESIZE_ + QVGA|CIF|VGA|SVGA|XGA|SXGA|UXGA
-      .jpeg_quality = 15,                  // The quality of the JPEG image, ranging from 0 to 63.
+      .jpeg_quality = 5,                  // The quality of the JPEG image, ranging from 0 to 63. below 2 getting FB starts to fail
       .fb_count = 2,                       // The number of frame buffers to use.
       .grab_mode = CAMERA_GRAB_LATEST      //  The image capture mode.
   };
@@ -272,20 +272,15 @@ static void get_frame(void *param){
         ESP_LOGI("main_loop","trying to get FB");
 
         if (!fb) {
-            vTaskDelay(pdMS_TO_TICKS(1));
-            continue;
-        }
-
-        // queue the pointer (queue holds camera_fb_t*)
-        if (xQueueSend(frame_queue, &fb, pdMS_TO_TICKS(10)) != pdTRUE) {
+            // getting fb failed for some reason
+        } else if (xQueueSend(frame_queue, &fb, pdMS_TO_TICKS(1)) != pdTRUE) {
+            // try to queue the pointer (queue holds camera_fb_t*)
             // queue full or failed: return the frame immediately
             esp_camera_fb_return(fb);
             fb = NULL;
-            vTaskDelay(1);
-            continue;
+        } else {
         }
-        vTaskDelay(1);
-        // DO NOT call esp_camera_fb_return(fb) here if send succeeded.
+        vTaskDelay(1); // for other tasks
     }
 }
 
@@ -314,7 +309,7 @@ void app_main(void)
     # elifdef UDP_BACKEND
         init_wifi_sta();
         init_udp();
-        xTaskCreatePinnedToCore(send_frame_udp, "send_frame_udp", 12288, NULL, 4, &pxCreatedTask2, 0);
+        xTaskCreatePinnedToCore(send_frame_udp, "send_frame_udp", 8000, NULL, 4, &pxCreatedTask2, 0);
     # elifdef SERIAL_BACKEND
         init_serial();
         xTaskCreatePinnedToCore(send_frame_esp_serial, "send_frame_serial", 12288, NULL, 4, &pxCreatedTask2, 0);
@@ -327,7 +322,7 @@ void app_main(void)
      */ 
     TaskHandle_t pxCreatedTask1;
     init_camera();
-    xTaskCreatePinnedToCore(get_frame, "get_frame", 12288, NULL, 3, &pxCreatedTask1, 1);
+    xTaskCreatePinnedToCore(get_frame, "get_frame", 8000, NULL, 3, &pxCreatedTask1, 1);
 
     esp_log_level_set("*", ESP_LOG_WARN);
 }
