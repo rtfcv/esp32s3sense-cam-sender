@@ -97,8 +97,9 @@ static void init_wifi_sta(void)
         .sta = {
             .ssid = WIFI_ID,
             .password = WIFI_PW,
-            .threshold.authmode = WIFI_AUTH_WPA2_WPA3_PSK,
-            .sae_pwe_h2e = WPA3_SAE_PWE_BOTH,
+            .threshold.authmode = WIFI_AUTH_WPA2_PSK,
+            // .threshold.authmode = WIFI_AUTH_WPA2_WPA3_PSK,
+            // .sae_pwe_h2e = WPA3_SAE_PWE_BOTH,
         },
     };
 
@@ -255,7 +256,7 @@ static void init_camera()
       // .fb_location = CAMERA_FB_IN_PSRAM,   // Set the frame buffer storage location
       .fb_location = CAMERA_FB_IN_DRAM,   // Set the frame buffer storage location
       .pixel_format = PIXFORMAT_JPEG,      // The pixel format of the image: PIXFORMAT_ + YUV422|GRAYSCALE|RGB565|JPEG
-      .frame_size = FRAMESIZE_CIF,        // The resolution size of the image: FRAMESIZE_ + QVGA|CIF|VGA|SVGA|XGA|SXGA|UXGA
+      .frame_size = FRAMESIZE_QVGA,        // The resolution size of the image: FRAMESIZE_ + QVGA|CIF|VGA|SVGA|XGA|SXGA|UXGA
       // .frame_size = FRAMESIZE_QQVGA,      // The resolution size of the image: FRAMESIZE_ + QVGA|CIF|VGA|SVGA|XGA|SXGA|UXGA
       .jpeg_quality = 5,                  // The quality of the JPEG image, ranging from 0 to 63. below 2 getting FB starts to fail
       .fb_count = 2,                       // The number of frame buffers to use.
@@ -272,15 +273,17 @@ static void get_frame(void *param){
         ESP_LOGI("main_loop","trying to get FB");
 
         if (!fb) {
-            // getting fb failed for some reason
+            /* getting fb failed for some reason */
+            vTaskDelay(1); /* for other tasks */
         } else if (xQueueSend(frame_queue, &fb, pdMS_TO_TICKS(1)) != pdTRUE) {
-            // try to queue the pointer (queue holds camera_fb_t*)
-            // queue full or failed: return the frame immediately
+            /* try to queue the pointer (queue holds camera_fb_t*)
+               queue full or failed: return the frame immediately */
             esp_camera_fb_return(fb);
             fb = NULL;
+            vTaskDelay(1); // for other tasks
         } else {
+            vTaskDelay(pdMS_TO_TICKS(16));  /* max out at 60fps */
         }
-        vTaskDelay(1); // for other tasks
     }
 }
 
